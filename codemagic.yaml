@@ -1,0 +1,34 @@
+workflows:
+  build-ios-ipa:
+    name: Build Unsigned IPA
+    max_build_duration: 15
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate Xcode project
+        script: |
+          if [ -f "project.yml" ]; then
+            which xcodegen >/dev/null 2>&1 || brew install xcodegen
+            xcodegen generate
+          fi
+      - name: Build unsigned IPA
+        script: |
+          PROJ=$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$PROJ" | awk '/Schemes:/{flag=1;next}/^[[:space:]]*$/{flag=0}flag' | head -n 1 | xargs)
+          xcodebuild -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+          mkdir -p build/ipa/Payload
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa && zip -r ../../DouyinRemote.ipa Payload
+    artifacts:
+      - DouyinRemote.ipa
