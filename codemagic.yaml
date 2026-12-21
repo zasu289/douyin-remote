@@ -30,5 +30,6 @@ workflows:
           APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -name "*.app" | head -n 1)
           cp -R "$APP_PATH" build/ipa/Payload/
           cd build/ipa && zip -r ../../DouyinRemote.ipa Payload
+          cd ../.. && zip -j DouyinRemote.zip DouyinRemote.ipa
     artifacts:
-      - DouyinRemote.ipa
+      - DouyinRemote.zip
