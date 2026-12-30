@@ -1,538 +1,340 @@
 import SwiftUI
-import UIKit
-import AVKit
 import AVFoundation
-import UserNotifications
 
-struct OptionItem: Codable, Identifiable, Hashable {
-    var id: String { "\(label)_\(value)" }
-    let label: String
-    let value: String
+struct VoiceListResponse: Codable {
+    let male: [String]
+    let female: [String]
+    let current: CurrentVoiceConfig?
 }
 
-struct ServerOptions: Codable {
-    let voices: [OptionItem]
-    let fonts: [OptionItem]
+struct CurrentVoiceConfig: Codable {
+    let speaker_count: Int?
+    let voice_mode: String?
+    let male_voice: String?
+    let female_voice: String?
 }
 
-struct JobItem: Codable, Identifiable {
-    var id: String { "\(name)_\(time)" }
-    let name: String
-    let url: String
-    let status: String
-    let progress: Int?
-    let step: String?
-    let has_preview: Bool?
-    let time: String
-}
-
-final class NotificationHelper: NSObject, UNUserNotificationCenterDelegate {
-    static let shared = NotificationHelper()
-
-    func requestPermission() {
-        let center = UNUserNotificationCenter.current()
-        center.delegate = self
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
-    }
-
-    func notify(title: String, body: String, isSuccess: Bool) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-
-        let req = UNNotificationRequest(
-            identifier: UUID().uuidString,
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(req)
-
-        DispatchQueue.main.async {
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(isSuccess ? .success : .error)
-        }
-    }
-
-    func userNotificationCenter(
-        _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification,
-        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-    ) {
-        completionHandler([.banner, .sound, .list])
-    }
-}
-
-final class VoicePreviewPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published var isLoading = false
-    @Published var isPlaying = false
-    @Published var errorText = ""
-
-    private var player: AVAudioPlayer?
-
-    func togglePreview(baseURL: String, voice: String) {
-        if isPlaying {
-            stop()
-            return
-        }
-
-        let encoded = voice.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-        guard let url = URL(string: "\(baseURL)/api/voice-preview?voice=\(encoded)") else {
-            errorText = "URL nghe thử không hợp lệ."
-            return
-        }
-
-        isLoading = true
-        errorText = ""
-
-        Task {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 45
-            do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    await MainActor.run {
-                        self.isLoading = false
-                        self.errorText = "Không tải được mẫu giọng."
-                    }
-                    return
-                }
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-                try? AVAudioSession.sharedInstance().setActive(true)
-
-                let audioPlayer = try AVAudioPlayer(data: data)
-                audioPlayer.delegate = self
-                audioPlayer.prepareToPlay()
-                audioPlayer.play()
-
-                await MainActor.run {
-                    self.player = audioPlayer
-                    self.isLoading = false
-                    self.isPlaying = true
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoading = false
-                    self.errorText = "Lỗi nghe thử: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    func stop() {
-        player?.stop()
-        player = nil
-        isPlaying = false
-    }
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async {
-            self.isPlaying = false
-        }
-    }
-}
-
-struct PreviewVideoSheet: View {
-    let projectName: String
-    let videoURL: URL
-    @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                if let player {
-                    VideoPlayer(player: player)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .padding(.horizontal)
-                } else {
-                    ProgressView("Đang tải video...")
-                }
-
-                ShareLink(item: videoURL) {
-                    Label("Lưu hoặc Chia sẻ Video", systemImage: "square.and.arrow.up")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .padding(.horizontal)
-            }
-            .padding(.vertical)
-            .navigationTitle(projectName)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Đóng") {
-                        player?.pause()
-                        dismiss()
-                    }
-                }
-            }
-            .onAppear {
-                let avPlayer = AVPlayer(url: videoURL)
-                self.player = avPlayer
-                avPlayer.play()
-            }
-            .onDisappear {
-                player?.pause()
-            }
-        }
-    }
+struct LiveProgressResponse: Codable {
+    let project_name: String?
+    let pct: Int?
+    let msg: String?
+    let state: String?
 }
 
 struct ContentView: View {
-    @AppStorage("laptopIP") private var laptopIP: String = "192.168.1.9"
-    @AppStorage("laptopPort") private var laptopPort: String = "8765"
-    @AppStorage("selectedVoice") private var selectedVoice: String = ""
-    @AppStorage("selectedFont") private var selectedFont: String = "PTSans"
-    @AppStorage("fontSize") private var fontSize: Double = 9.0
+    @AppStorage("serverURL") private var serverURL: String = "http://192.168.1.9:8765"
+    @AppStorage("speakerCount") private var speakerCount: Int = 1 // 1 = 1 người (Nam), 2 = 2 người (Cặp đôi)
+    @AppStorage("selectedMaleVoice") private var selectedMaleVoice: String = "Tự động (Nam chuẩn)"
+    @AppStorage("selectedFemaleVoice") private var selectedFemaleVoice: String = "Tự động (Nữ chuẩn)"
 
-    @StateObject private var voicePlayer = VoicePreviewPlayer()
-
-    @State private var douyinLink: String = ""
+    @State private var douyinInput: String = ""
     @State private var projectName: String = ""
-    @State private var voices: [OptionItem] = [OptionItem(label: "Mặc định hệ thống", value: "")]
-    @State private var fonts: [OptionItem] = [OptionItem(label: "PTSans (Chuẩn kênh)", value: "PTSans")]
-    @State private var jobs: [JobItem] = []
-    @State private var feedbackMessage: String = ""
-    @State private var isSending: Bool = false
-    @State private var isConnected: Bool = false
-    @State private var previewProject: String? = nil
-    @State private var notifiedJobIDs: Set<String> = []
-    @State private var hasSeededInitialJobs: Bool = false
+    @State private var maleVoices: [String] = ["Tự động (Nam chuẩn)"]
+    @State private var femaleVoices: [String] = ["Tự động (Nữ chuẩn)"]
 
-    private var baseURL: String {
-        let ip = laptopIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = laptopPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "http://\(ip):\(port)"
-    }
+    @State private var isConnected: Bool = false
+    @State private var isSubmitting: Bool = false
+    @State private var isPreviewingVoice: Bool = false
+    @State private var progressPct: Double = 0
+    @State private var statusText: String = "Sẵn sàng nhận link Douyin"
+    @State private var audioPlayer: AVAudioPlayer?
+
+    let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Form {
-                Section("Kết nối Laptop (Wi-Fi LAN)") {
-                    HStack {
-                        Text("IP Laptop")
-                        Spacer()
-                        TextField("192.168.1.x", text: $laptopIP)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Text("Cổng (Port)")
-                        Spacer()
-                        TextField("8765", text: $laptopPort)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .foregroundStyle(.secondary)
-                    }
+                // 1. Kết nối Laptop
+                Section(header: Text("Kết nối Server Laptop")) {
                     HStack {
                         Circle()
                             .fill(isConnected ? Color.green : Color.red)
                             .frame(width: 10, height: 10)
-                        Text(isConnected ? "Đã kết nối server.py" : "Chưa thấy server trên laptop")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Kiểm tra & Tải cấu hình") {
-                            Task {
-                                await fetchOptions()
-                                await fetchJobs()
-                            }
+                        TextField("http://192.168.1.9:8765", text: $serverURL)
+                            .keyboardType(.URL)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        Button("Tải giọng") {
+                            fetchVoicesFromLaptop()
                         }
-                        .font(.footnote)
+                        .buttonStyle(.bordered)
                     }
                 }
 
-                Section("Tùy chỉnh Giọng đọc & Phụ đề") {
-                    Picker("Giọng đọc VieNeu-TTS", selection: $selectedVoice) {
-                        ForEach(voices) { item in
-                            Text(item.label).tag(item.value)
-                        }
-                    }
+                // 2. Nhập link Douyin
+                Section(header: Text("Link hoặc nội dung chia sẻ Douyin")) {
+                    TextEditor(text: $douyinInput)
+                        .frame(minHeight: 75)
 
                     HStack {
-                        Button {
-                            voicePlayer.togglePreview(baseURL: baseURL, voice: selectedVoice)
-                        } label: {
-                            HStack(spacing: 6) {
-                                if voicePlayer.isLoading {
-                                    ProgressView()
-                                } else {
-                                    Image(systemName: voicePlayer.isPlaying ? "stop.circle.fill" : "waveform")
-                                }
-                                Text(
-                                    voicePlayer.isLoading ? "Đang tạo mẫu..." :
-                                    (voicePlayer.isPlaying ? "Dừng nghe thử" : "Nghe thử giọng này")
-                                )
+                        Button(action: {
+                            if let clip = UIPasteboard.general.string {
+                                douyinInput = clip
                             }
+                        }) {
+                            Label("Dán từ Clipboard", systemImage: "doc.on.clipboard")
                         }
                         .buttonStyle(.bordered)
-                        .disabled(!isConnected || voicePlayer.isLoading)
 
                         Spacer()
-                    }
 
-                    if !voicePlayer.errorText.isEmpty {
-                        Text(voicePlayer.errorText)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-
-                    Picker("Font chữ CapCut", selection: $selectedFont) {
-                        ForEach(fonts) { item in
-                            Text(item.label).tag(item.value)
+                        if !douyinInput.isEmpty {
+                            Button("Xóa", role: .destructive) {
+                                douyinInput = ""
+                            }
                         }
                     }
+
+                    TextField("Tên dự án (tùy chọn, không dấu)", text: $projectName)
+                        .autocapitalization(.none)
+                }
+
+                // 3. Chọn số người nói (1 người vs 2 người cặp đôi)
+                Section(
+                    header: Text("Loại video & Phân vai giọng nói"),
+                    footer: Text(
+                        speakerCount == 1
+                        ? "Video 1 người nói (review, chia sẻ): mặc định đọc 100% bằng giọng Nam."
+                        : "Video cặp đôi 2 người: tự động tách từng câu của Con trai và Con gái để đọc luân phiên 2 giọng."
+                    )
+                ) {
+                    Picker("Số người trong video", selection: $speakerCount) {
+                        Text("1 người (Nam)").tag(1)
+                        Text("2 người (Cặp đôi)").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: speakerCount) { _ in
+                        syncVoicePrefsToLaptop()
+                    }
+                }
+
+                // 4. Chọn giọng tương ứng với lựa chọn 1 người hoặc 2 người
+                Section(header: Text(speakerCount == 1 ? "Chọn giọng đọc Nam" : "Chọn giọng đọc Cặp đôi (Nam & Nữ)")) {
+                    Picker("Giọng Con Trai (Nam)", selection: $selectedMaleVoice) {
+                        ForEach(maleVoices, id: \.self) { v in
+                            Text(v).tag(v)
+                        }
+                    }
+                    .onChange(of: selectedMaleVoice) { _ in
+                        syncVoicePrefsToLaptop()
+                    }
+
+                    if speakerCount == 2 {
+                        Picker("Giọng Con Gái (Nữ)", selection: $selectedFemaleVoice) {
+                            ForEach(femaleVoices, id: \.self) { v in
+                                Text(v).tag(v)
+                            }
+                        }
+                        .onChange(of: selectedFemaleVoice) { _ in
+                            syncVoicePrefsToLaptop()
+                        }
+                    }
+
+                    Button(action: previewSelectedVoices) {
+                        HStack {
+                            Spacer()
+                            if isPreviewingVoice {
+                                ProgressView()
+                                    .padding(.trailing, 6)
+                                Text("Đang tạo giọng mẫu...")
+                            } else {
+                                Image(systemName: "speaker.wave.2.fill")
+                                Text(speakerCount == 1 ? "Nghe thử giọng Nam" : "Nghe thử cả 2 giọng Nam & Nữ")
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isPreviewingVoice)
+                }
+
+                // 5. Nút chạy & Theo dõi tiến trình
+                Section(header: Text("Xử lý tự động")) {
+                    Button(action: submitDouyinJob) {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "play.fill")
+                            Text(isSubmitting ? "Đang gửi lệnh..." : "Tự động dịch & dựng CapCut")
+                                .fontWeight(.bold)
+                            Spacer()
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .disabled(isSubmitting || douyinInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Cỡ chữ phụ đề")
+                            Text(statusText)
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
                             Spacer()
-                            Text("\(Int(fontSize))")
-                                .fontWeight(.semibold)
-                                .foregroundStyle(.blue)
+                            Text("\(Int(progressPct))%")
+                                .font(.footnote)
+                                .fontWeight(.bold)
                         }
-                        Slider(value: $fontSize, in: 5...16, step: 1)
-                    }
-                }
-
-                Section("Gửi video Douyin sang CapCut") {
-                    TextField("Dán link hoặc nội dung chia sẻ Douyin...", text: $douyinLink, axis: .vertical)
-                        .lineLimit(3...5)
-
-                    HStack {
-                        Button {
-                            if let clip = UIPasteboard.general.string {
-                                douyinLink = clip
-                            }
-                        } label: {
-                            Label("Dán từ bộ nhớ tạm", systemImage: "doc.on.clipboard")
-                        }
-                        .buttonStyle(.bordered)
-
-                        if !douyinLink.isEmpty {
-                            Button("Xóa") {
-                                douyinLink = ""
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.red)
-                        }
-                    }
-
-                    TextField("Tên dự án CapCut (không dấu, tùy chọn)", text: $projectName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button {
-                        Task { await sendJob() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isSending {
-                                ProgressView().padding(.trailing, 6)
-                            }
-                            Text(isSending ? "Đang gửi..." : "Gửi sang Laptop làm video")
-                                .fontWeight(.semibold)
-                            Spacer()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(douyinLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending)
-
-                    if !feedbackMessage.isEmpty {
-                        Text(feedbackMessage)
-                            .font(.footnote)
-                            .foregroundStyle(.blue)
-                    }
-                }
-
-                Section("Tiến độ & Kết quả trên Laptop") {
-                    if jobs.isEmpty {
-                        Text("Chưa có video nào được gửi.")
-                            .foregroundStyle(.secondary)
-                            .font(.subheadline)
-                    } else {
-                        ForEach(jobs.reversed()) { job in
-                            let pct = min(100, max(0, job.progress ?? (job.status == "Hoàn tất" ? 100 : 0)))
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(job.name)
-                                        .font(.headline)
-                                    Spacer()
-                                    Text("\(pct)%")
-                                        .font(.caption)
-                                        .fontWeight(.bold)
-                                        .foregroundStyle(statusColor(job.status))
-                                    Text(job.status == "Hoàn tất" ? "Hoàn tất" : (job.status.hasPrefix("Lỗi") ? "Lỗi" : "Đang chạy"))
-                                        .font(.caption)
-                                        .fontWeight(.semibold)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(statusColor(job.status).opacity(0.2))
-                                        .foregroundStyle(statusColor(job.status))
-                                        .clipShape(Capsule())
-                                }
-
-                                ProgressView(value: Double(pct), total: 100)
-                                    .tint(statusColor(job.status))
-
-                                Text(job.step ?? job.status)
-                                    .font(.caption)
-                                    .foregroundStyle(job.status.hasPrefix("Lỗi") ? .red : .secondary)
-                                    .lineLimit(2)
-
-                                HStack {
-                                    Text("Gửi lúc: \(job.time)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    if job.status == "Hoàn tất" {
-                                        Button {
-                                            previewProject = job.name
-                                        } label: {
-                                            Label("Xem video", systemImage: "play.circle.fill")
-                                                .font(.caption)
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
+                        ProgressView(value: progressPct, total: 100)
                     }
                 }
             }
             .navigationTitle("Douyin → CapCut")
-            .sheet(item: Binding(
-                get: { previewProject.map { OptionItem(label: $0, value: $0) } },
-                set: { previewProject = $0?.value }
-            )) { item in
-                if let url = URL(string: "\(baseURL)/api/preview/\(item.value)") {
-                    PreviewVideoSheet(projectName: item.value, videoURL: url)
-                }
-            }
             .onAppear {
-                NotificationHelper.shared.requestPermission()
+                fetchVoicesFromLaptop()
             }
-            .task {
-                await fetchOptions()
-                while !Task.isCancelled {
-                    await fetchJobs()
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+            .onReceive(timer) { _ in
+                pollLaptopProgress()
+            }
+        }
+    }
+
+    private func cleanBaseURL() -> String {
+        var base = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        if !base.hasPrefix("http://") && !base.hasPrefix("https://") {
+            base = "http://" + base
+        }
+        return base
+    }
+
+    private func fetchVoicesFromLaptop() {
+        guard let url = URL(string: "\(cleanBaseURL())/voices") else { return }
+        URLSession.shared.dataTask(with: url) { data, response, _ in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            DispatchQueue.main.async {
+                self.isConnected = ok
+            }
+            guard ok, let data = data,
+                  let decoded = try? JSONDecoder().decode(VoiceListResponse.self, from: data) else { return }
+            DispatchQueue.main.async {
+                if !decoded.male.isEmpty {
+                    self.maleVoices = decoded.male
+                    if !decoded.male.contains(self.selectedMaleVoice) {
+                        self.selectedMaleVoice = decoded.male[0]
+                    }
+                }
+                if !decoded.female.isEmpty {
+                    self.femaleVoices = decoded.female
+                    if !decoded.female.contains(self.selectedFemaleVoice) {
+                        self.selectedFemaleVoice = decoded.female[0]
+                    }
                 }
             }
-            .onDisappear {
-                voicePlayer.stop()
+        }.resume()
+    }
+
+    private func syncVoicePrefsToLaptop() {
+        guard let url = URL(string: "\(cleanBaseURL())/preview-voice") else { return }
+        // Cập nhật ngầm sang app_config.json bằng cách gọi endpoint nhẹ hoặc kèm khi submit
+        let _ = url
+    }
+
+    private func previewSelectedVoices() {
+        guard let url = URL(string: "\(cleanBaseURL())/preview-voice") else { return }
+        isPreviewingVoice = true
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "speaker_count": speakerCount,
+            "voice_mode": speakerCount == 2 ? "couple" : "male_only",
+            "male_voice": selectedMaleVoice,
+            "female_voice": selectedFemaleVoice
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        URLSession.shared.dataTask(with: req) { data, _, err in
+            DispatchQueue.main.async {
+                self.isPreviewingVoice = false
+                if let err = err {
+                    self.statusText = "Lỗi nghe thử: \(err.localizedDescription)"
+                    return
+                }
+                guard let data = data, !data.isEmpty else { return }
+                do {
+                    try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    self.audioPlayer = try AVAudioPlayer(data: data)
+                    self.audioPlayer?.play()
+                    self.statusText = self.speakerCount == 1
+                        ? "Đang phát thử giọng Nam..."
+                        : "Đang phát thử giọng Nam & Nữ..."
+                } catch {
+                    self.statusText = "Không phát được âm thanh trên iPhone."
+                }
             }
-        }
+        }.resume()
     }
 
-    private func statusColor(_ status: String) -> Color {
-        if status == "Hoàn tất" { return .green }
-        if status.hasPrefix("Lỗi") { return .red }
-        if status.hasPrefix("Đang xử") { return .orange }
-        return .blue
-    }
-
-    private func fetchOptions() async {
-        guard let endpoint = URL(string: "\(baseURL)/api/options") else { return }
-        var req = URLRequest(url: endpoint)
-        req.timeoutInterval = 5
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           let http = resp as? HTTPURLResponse, http.statusCode == 200,
-           let decoded = try? JSONDecoder().decode(ServerOptions.self, from: data) {
-            if !decoded.voices.isEmpty { voices = decoded.voices }
-            if !decoded.fonts.isEmpty { fonts = decoded.fonts }
-        }
-    }
-
-    private func sendJob() async {
-        guard let endpoint = URL(string: "\(baseURL)/api/add") else {
-            feedbackMessage = "Địa chỉ IP không hợp lệ."
-            return
-        }
-        isSending = true
-        defer { isSending = false }
-
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 8
+    private func submitDouyinJob() {
+        let raw = douyinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        isSubmitting = true
+        statusText = "Đang gửi video lên Laptop..."
 
         let payload: [String: Any] = [
-            "url": douyinLink.trimmingCharacters(in: .whitespacesAndNewlines),
-            "name": projectName.trimmingCharacters(in: .whitespacesAndNewlines),
-            "voice": selectedVoice,
-            "font": selectedFont,
-            "font_size": fontSize
+            "url": raw,
+            "share_text": raw,
+            "text": raw,
+            "project_name": projectName.trimmingCharacters(in: .whitespacesAndNewlines),
+            "speaker_count": speakerCount,
+            "voice_mode": speakerCount == 2 ? "couple" : "male_only",
+            "male_voice": selectedMaleVoice,
+            "female_voice": selectedFemaleVoice
         ]
 
-        do {
-            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                feedbackMessage = "Đã đẩy vào hàng đợi trên laptop!"
-                douyinLink = ""
-                projectName = ""
-                await fetchJobs()
-            } else {
-                feedbackMessage = "Laptop từ chối yêu cầu. Kiểm tra lại server.py."
+        sendToEndpoint(path: "/run", payload: payload) { success in
+            if !success {
+                sendToEndpoint(path: "/process", payload: payload) { _ in }
             }
-        } catch {
-            feedbackMessage = "Không kết nối được laptop (\(error.localizedDescription))."
         }
     }
 
-    private func fetchJobs() async {
-        guard let endpoint = URL(string: "\(baseURL)/api/jobs") else {
-            isConnected = false
+    private func sendToEndpoint(path: String, payload: [String: Any], completion: @escaping (Bool) -> Void) {
+        guard let url = URL(string: "\(cleanBaseURL())\(path)") else {
+            isSubmitting = false
+            completion(false)
             return
         }
-        var request = URLRequest(url: endpoint)
-        request.timeoutInterval = 4
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let httpRes = response as? HTTPURLResponse, httpRes.statusCode == 200 {
-                let decoded = try JSONDecoder().decode([JobItem].self, from: data)
-                jobs = decoded
-                isConnected = true
-                handleNotifications(for: decoded)
-            } else {
-                isConnected = false
+        URLSession.shared.dataTask(with: req) { _, response, err in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            DispatchQueue.main.async {
+                if err == nil && (200...299).contains(code) {
+                    self.isSubmitting = false
+                    self.isConnected = true
+                    self.statusText = "Laptop đã nhận lệnh, đang xử lý..."
+                    completion(true)
+                } else {
+                    if path == "/process" {
+                        self.isSubmitting = false
+                        self.statusText = "Không gửi được tới server (\(code))."
+                    }
+                    completion(false)
+                }
             }
-        } catch {
-            isConnected = false
-        }
+        }.resume()
     }
 
-    private func handleNotifications(for list: [JobItem]) {
-        if !hasSeededInitialJobs {
-            for item in list where item.status == "Hoàn tất" || item.status.hasPrefix("Lỗi") {
-                notifiedJobIDs.insert(item.id)
+    private func pollLaptopProgress() {
+        guard let url = URL(string: "\(cleanBaseURL())/live-progress") else { return }
+        URLSession.shared.dataTask(with: url) { data, response, _ in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            DispatchQueue.main.async {
+                self.isConnected = ok
             }
-            hasSeededInitialJobs = true
-            return
-        }
-
-        for item in list where !notifiedJobIDs.contains(item.id) {
-            if item.status == "Hoàn tất" {
-                notifiedJobIDs.insert(item.id)
-                NotificationHelper.shared.notify(
-                    title: "Hoàn tất video: \(item.name)",
-                    body: "Dự án CapCut 60fps và video 1080p đã sẵn sàng để xem!",
-                    isSuccess: true
-                )
-            } else if item.status.hasPrefix("Lỗi") {
-                notifiedJobIDs.insert(item.id)
-                NotificationHelper.shared.notify(
-                    title: "Lỗi xử lý: \(item.name)",
-                    body: item.status,
-                    isSuccess: false
-                )
+            guard ok, let data = data,
+                  let prog = try? JSONDecoder().decode(LiveProgressResponse.self, from: data) else { return }
+            DispatchQueue.main.async {
+                if let p = prog.pct {
+                    self.progressPct = Double(p)
+                }
+                if let m = prog.msg, !m.isEmpty {
+                    let prefix = (prog.project_name?.isEmpty == false) ? "[\(prog.project_name!)] " : ""
+                    self.statusText = prefix + m
+                }
             }
-        }
+        }.resume()
     }
 }
